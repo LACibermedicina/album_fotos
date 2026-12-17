@@ -1,0 +1,77 @@
+# Álbum de Fotos — app standalone
+
+Um álbum de fotos e vídeos que roda no seu computador. Ele lê uma pasta que você escolhe, organiza tudo automaticamente por data e abre no navegador (inclusive no celular, se estiver na mesma rede Wi-Fi).
+
+## Como iniciar
+
+1. Instale o **Python 3.8 ou mais recente**: https://www.python.org/downloads/ (no Windows, marque "Add Python to PATH").
+2. (Recomendado) Instale o Pillow para miniaturas rápidas: `pip install pillow`
+   - Fotos HEIC de iPhone: `pip install pillow-heif`
+   - Miniaturas de vídeos: instale o **ffmpeg** e coloque-o no PATH.
+3. Abra o app:
+   - **Windows:** clique duas vezes em `iniciar.bat`
+   - **macOS / Linux:** rode `./iniciar.sh` (ou `python3 album.py`)
+4. O navegador abre em `http://127.0.0.1:8765`. Na primeira tela, crie o administrador e escolha a pasta das fotos.
+
+### Opções de linha de comando
+
+| Opção | Efeito |
+|---|---|
+| `--dir "D:\Fotos"` | Define a pasta de mídia |
+| `--lan` | Permite o acesso de outros aparelhos da rede (o endereço aparece no terminal) |
+| `--port 9000` | Muda a porta |
+| `--data PASTA` | Muda o local onde os dados do app ficam salvos |
+| `--no-browser` | Não abre o navegador automaticamente |
+
+## Recursos
+
+- **Configuração e registro persistentes:** configurações, usuários, preferências, favoritos, álbuns, índice de mídias e registro de atividades ficam em `album_dados/album.db` (SQLite). Tudo continua igual depois de fechar e abrir o app, e vale para todos os usuários.
+- **Usuários:** administrador e usuários comuns, cadastro aberto (pode ser desligado), sessão lembrada por 30 dias, troca de senha e gerenciamento de contas pelo administrador.
+- **Preferências por usuário:** tema claro/escuro, tamanho das miniaturas, agrupamento por dia/mês/ano, ordem e tempo da apresentação de slides.
+- **Organização automática por data:** a data vem do EXIF da foto, depois dos metadados do vídeo, depois do nome do arquivo (`IMG_20230514_…`, `WhatsApp Image 2020-02-29 at …`) e, por último, da data de modificação do arquivo. O administrador pode corrigir datas manualmente.
+- **Linha do tempo:** anos e meses na barra lateral, com contagem.
+- **Visualizador:** setas do teclado, gestos de deslizar, pinça e toque duplo para zoom, roda do mouse, apresentação de slides, faixa de miniaturas, painel de informações e download.
+- **Álbuns** compartilhados ou privados, **favoritos** individuais, seleção múltipla (Ctrl/Shift+clique ou toque longo no celular) e busca por nome ou pasta.
+- **Monitoramento da pasta:** novas fotos são detectadas automaticamente (o intervalo é configurável).
+- **Organizador de arquivos:** move ou copia os arquivos no disco para pastas como `2024/07-Julho`, com prévia antes de executar. Ao mover, os álbuns e favoritos são mantidos.
+
+## Atalhos do visualizador
+
+`←` `→` navegar · `Espaço` apresentação de slides ou play/pause · `F` favorito · `I` informações · `+` `-` `0` zoom · `Esc` fechar
+
+## Formatos
+
+Fotos: jpg, png, gif, webp, bmp, avif, heic*, tif*  ·  Vídeos: mp4, mov, m4v, webm, mkv, 3gp (avi, wmv e mts são listados, mas o navegador pode não reproduzi-los; nesses casos use o botão de download).
+\* convertidos para exibição quando o Pillow está instalado.
+
+## Segurança
+
+Por padrão, o app só aceita conexões do próprio computador. Com `--lan`, qualquer pessoa da rede pode abrir a página. Por isso, desligue o "cadastro aberto" em Configurações → Geral se não quiser novas contas. Os arquivos só são servidos a usuários logados.
+
+## Instalar na VPS (album.m3d.pro)
+
+1. No DNS de `m3d.pro`, crie um registro **A**: `album` → `159.223.22.82`.
+2. Na VPS, via SSH:
+   ```bash
+   git clone https://github.com/LACibermedicina/album_fotos.git
+   cd album_fotos
+   sudo bash deploy/instalar_vps.sh            # procura a pasta Fotos do medph7
+   # ou: sudo bash deploy/instalar_vps.sh /caminho/das/Fotos album.m3d.pro seu@email.com
+   ```
+3. Abra `https://album.m3d.pro` e crie o administrador.
+
+O instalador detecta se o servidor usa Nginx ou Apache e configura o subdomínio nele. Ele também ativa o HTTPS (Let's Encrypt) e cria o serviço `album` no systemd. As fotos são lidas **somente para leitura**.
+
+Para atualizar depois:
+```bash
+cd album_fotos && git pull && sudo install -m 644 album.py /opt/album/album.py && sudo systemctl restart album
+```
+
+## Estrutura
+
+| Arquivo | Para que serve |
+|---|---|
+| `album.py` | O app inteiro (servidor + interface), sem dependências obrigatórias |
+| `iniciar.bat` / `iniciar.sh` | Abre o app no computador local |
+| `deploy/instalar_vps.sh` | Instalação na VPS com proxy reverso e HTTPS |
+| `demo/index.html` | Demonstração estática com dados de exemplo (abre direto no navegador) |
