@@ -22,6 +22,7 @@ Um álbum de fotos e vídeos que roda no seu computador. Ele lê uma pasta que v
 | `--port 9000` | Muda a porta |
 | `--data PASTA` | Muda o local onde os dados do app ficam salvos |
 | `--no-browser` | Não abre o navegador automaticamente |
+| `--porta-fixa` | Encerra com erro se a porta estiver ocupada, em vez de tentar a próxima |
 
 ## Recursos
 
@@ -50,19 +51,33 @@ Por padrão, o app só aceita conexões do próprio computador. Com `--lan`, qua
 
 ## Instalar na VPS (album.m3d.pro)
 
+O app roda numa **porta própria, acima de 1024, que nenhum outro serviço da VPS usa**. O subdomínio `album.m3d.pro` chega pelo Nginx ou Apache (portas 80/443, com HTTPS), que repassa as requisições para essa porta.
+
 1. No DNS de `m3d.pro`, crie um registro **A**: `album` → `159.223.22.82`.
 2. Na VPS, via SSH:
    ```bash
    git clone https://github.com/LACibermedicina/album_fotos.git
    cd album_fotos
-   sudo bash deploy/instalar_vps.sh            # procura a pasta Fotos do medph7
-   # ou: sudo bash deploy/instalar_vps.sh /caminho/das/Fotos album.m3d.pro seu@email.com
+   sudo bash deploy/instalar_vps.sh                  # escolhe sozinho a primeira porta livre a partir de 8765
+   sudo bash deploy/instalar_vps.sh --porta 8790     # ou define a porta
    ```
 3. Abra `https://album.m3d.pro` e crie o administrador.
 
-O instalador detecta se o servidor usa Nginx ou Apache e configura o subdomínio nele. Ele também ativa o HTTPS (Let's Encrypt) e cria o serviço `album` no systemd. As fotos são lidas **somente para leitura**.
+| Opção | Efeito |
+|---|---|
+| `--porta N` | Usa a porta N (1025–65535). O instalador recusa a porta se ela já estiver em uso e mostra qual programa a ocupa |
+| `--pasta CAMINHO` | Pasta das fotos. Sem essa opção, o instalador procura a pasta Fotos do medph7 |
+| `--dominio NOME` | Padrão: `album.m3d.pro` |
+| `--email EMAIL` | E-mail do certificado HTTPS |
+| `--expor-porta` | Também libera o acesso direto por `http://album.m3d.pro:PORTA` (sem HTTPS) |
 
-Para atualizar depois:
+Para verificar se uma porta está livre, o instalador confere os programas escutando (`ss`), as configurações do Nginx e do Apache e os containers Docker. Ao rodar o instalador de novo, ele mantém a mesma porta.
+
+A porta escolhida fica salva em `/etc/album.env`. O app roda com `--porta-fixa`: se alguém ocupar a porta, ele mostra um erro em vez de trocar de porta sozinho e deixar o subdomínio apontando para a porta errada. As fotos são lidas **somente para leitura**.
+
+Para trocar a porta depois, rode `sudo bash deploy/instalar_vps.sh --porta NOVA`.
+
+Para atualizar o app:
 ```bash
 cd album_fotos && git pull && sudo install -m 644 album.py /opt/album/album.py && sudo systemctl restart album
 ```

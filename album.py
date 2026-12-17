@@ -1288,6 +1288,8 @@ def main():
     ap.add_argument('--lan', action='store_true', help='aceitar conexões de outros aparelhos da rede local')
     ap.add_argument('--data', default=os.path.join(APP_DIR, 'album_dados'), help='pasta dos dados do app')
     ap.add_argument('--no-browser', action='store_true')
+    ap.add_argument('--porta-fixa', action='store_true',
+                    help='não tentar outra porta se a escolhida estiver ocupada (uso em servidor)')
     a = ap.parse_args()
     APP = App(os.path.abspath(a.data))
     if a.dir:
@@ -1296,14 +1298,16 @@ def main():
         APP.set_cfg('media_dir', os.path.abspath(a.dir))
     host = '0.0.0.0' if a.lan else a.host
     srv = None
-    for port in range(a.port, a.port + 20):
+    if not (1024 < a.port < 65536):
+        sys.exit(f'Porta inválida: {a.port} (use um número entre 1025 e 65535).')
+    for port in range(a.port, a.port + (1 if a.porta_fixa else 20)):
         try:
             srv = ThreadingHTTPServer((host, port), Handler)
             break
         except OSError:
             continue
     if not srv:
-        sys.exit('Nenhuma porta livre encontrada.')
+        sys.exit(f'A porta {a.port} já está em uso por outro programa.' if a.porta_fixa else 'Nenhuma porta livre encontrada.')
     srv.daemon_threads = True
     port = srv.server_address[1]
     url = f'http://127.0.0.1:{port}/'
