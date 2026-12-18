@@ -82,6 +82,24 @@ Para atualizar o app:
 cd album_fotos && git pull && sudo install -m 644 album.py /opt/album/album.py && sudo systemctl restart album
 ```
 
+## Pasta comum para os álbuns
+
+O script `deploy/criar_pasta_albuns.sh` cria uma pasta compartilhada (padrão `/srv/albuns`) onde várias pessoas podem enviar fotos:
+
+```bash
+sudo bash deploy/criar_pasta_albuns.sh \
+  --subpastas "Família,Viagens,Eventos" \
+  --usuario maria --usuario joao \
+  --incluir /var/www/medph7.m3d.pro/Fotos:medph7
+```
+
+- Cria o grupo `albuns`. Os membros desse grupo podem enviar, renomear e organizar fotos, e os arquivos novos herdam as permissões automaticamente (setgid + ACL).
+- `--incluir` mostra uma pasta já existente, como as Fotos do medph7, como subpasta **somente leitura**. Ela continua no lugar original, e a montagem fica salva no `/etc/fstab`.
+- `--web` também dá ao servidor web (`www-data`) permissão de escrita.
+- Se o álbum já estiver instalado, o script troca a pasta dele para a pasta comum e reinicia o serviço. Se ainda não estiver, instale apontando para ela: `sudo bash deploy/instalar_vps.sh --pasta /srv/albuns`.
+
+Para enviar fotos: `scp -r MinhasFotos usuario@159.223.22.82:/srv/albuns/Família/`, ou use SFTP (FileZilla/WinSCP) com um usuário do grupo.
+
 ## Estrutura
 
 | Arquivo | Para que serve |
@@ -89,4 +107,5 @@ cd album_fotos && git pull && sudo install -m 644 album.py /opt/album/album.py &
 | `album.py` | O app inteiro (servidor + interface), sem dependências obrigatórias |
 | `iniciar.bat` / `iniciar.sh` | Abre o app no computador local |
 | `deploy/instalar_vps.sh` | Instalação na VPS com proxy reverso e HTTPS |
+| `deploy/criar_pasta_albuns.sh` | Cria a pasta comum dos álbuns com permissões compartilhadas |
 | `demo/index.html` | Demonstração estática com dados de exemplo (abre direto no navegador) |

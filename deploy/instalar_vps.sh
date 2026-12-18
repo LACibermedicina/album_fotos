@@ -111,7 +111,13 @@ id album >/dev/null 2>&1 || useradd --system --home "$APP_DIR" --shell /usr/sbin
 mkdir -p "$APP_DIR" "$DADOS"
 install -m 644 "$ORIGEM/album.py" "$APP_DIR/album.py"
 chown -R album:album "$APP_DIR" "$DADOS"
-setfacl -R -m u:album:rX "$MIDIA"; setfacl -R -d -m u:album:rX "$MIDIA"
+if getent group albuns >/dev/null && [ "$(stat -c %G "$MIDIA")" = albuns ]; then
+  # pasta comum criada por deploy/criar_pasta_albuns.sh: o álbum pode ler e organizar
+  usermod -aG albuns album
+  setfacl -R -m u:album:rwX "$MIDIA" 2>/dev/null || true; setfacl -R -d -m u:album:rwX "$MIDIA" 2>/dev/null || true
+else
+  setfacl -R -m u:album:rX "$MIDIA"; setfacl -R -d -m u:album:rX "$MIDIA"
+fi
 P="$MIDIA"; while [ "$P" != "/" ]; do P="$(dirname "$P")"; setfacl -m u:album:x "$P" 2>/dev/null || true; done
 sudo -u album test -r "$MIDIA" || { echo "!! O usuário album não consegue ler $MIDIA"; exit 1; }
 
