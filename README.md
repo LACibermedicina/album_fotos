@@ -82,6 +82,23 @@ Para atualizar o app:
 cd album_fotos && git pull && sudo install -m 644 album.py /opt/album/album.py && sudo systemctl restart album
 ```
 
+## Proxy reverso: album.m3d.pro → porta do álbum
+
+O script `deploy/proxy_album.sh` faz o `album.m3d.pro` abrir o álbum, que roda numa porta interna acima de 1024 e livre. O `instalar_vps.sh` já chama esse script, mas ele também pode ser rodado sozinho, a qualquer momento:
+
+```bash
+sudo bash deploy/proxy_album.sh                 # valida a porta atual (ou escolhe uma livre) e configura o proxy
+sudo bash deploy/proxy_album.sh --porta 8790    # muda o álbum para a porta 8790 e atualiza o proxy
+sudo bash deploy/proxy_album.sh --sem-https     # só HTTP (enquanto o DNS propaga)
+```
+
+O que ele faz:
+
+1. Confere se a porta pertence ao processo do álbum. Se estiver ocupada por outro programa, escolhe outra livre (o teste cobre `ss`, Nginx, Apache, Caddy e Docker) e grava em `/etc/album.env`.
+2. Detecta o servidor web que já atende as portas 80/443 (**Nginx**, **Apache** ou **Caddy**) e cria só o site `album.m3d.pro` → `127.0.0.1:PORTA`, sem mexer no medph7 nem nos outros sites.
+3. Testa localmente se `album.m3d.pro` entrega o álbum, confere se o DNS aponta para a VPS e ativa o HTTPS (Let's Encrypt).
+4. Mostra ✓ ou ✗ em cada etapa, para você saber exatamente o que falta.
+
 ## Pasta comum para os álbuns
 
 O script `deploy/criar_pasta_albuns.sh` cria uma pasta compartilhada (padrão `/srv/albuns`) onde várias pessoas podem enviar fotos:
@@ -107,5 +124,6 @@ Para enviar fotos: `scp -r MinhasFotos usuario@159.223.22.82:/srv/albuns/Famíli
 | `album.py` | O app inteiro (servidor + interface), sem dependências obrigatórias |
 | `iniciar.bat` / `iniciar.sh` | Abre o app no computador local |
 | `deploy/instalar_vps.sh` | Instalação na VPS com proxy reverso e HTTPS |
+| `deploy/proxy_album.sh` | Proxy reverso album.m3d.pro → porta interna livre, com testes e HTTPS |
 | `deploy/criar_pasta_albuns.sh` | Cria a pasta comum dos álbuns com permissões compartilhadas |
 | `demo/index.html` | Demonstração estática com dados de exemplo (abre direto no navegador) |

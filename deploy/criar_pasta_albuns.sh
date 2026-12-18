@@ -83,7 +83,7 @@ for ITEM in ${INCLUIR[@]+"${INCLUIR[@]}"}; do
       echo "!! Não foi possível montar $ORIG em $DEST"; continue
     fi
   fi
-  grep -qsE "^[^#]*[[:space:]]$DEST[[:space:]]" /etc/fstab || echo "$ORIG $DEST none bind,ro 0 0" >> /etc/fstab
+  grep -qsE "^[^#]*[[:space:]]${DEST}[[:space:]]" /etc/fstab || echo "$ORIG $DEST none bind,ro 0 0" >> /etc/fstab
   echo "    + incluída (somente leitura): $ORIG -> $DEST"
 done
 

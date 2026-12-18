@@ -49,8 +49,9 @@ porta_em_config() {   # a porta aparece em configurações de outros serviços w
   command -v docker >/dev/null && docker ps --format '{{.Ports}}' 2>/dev/null | grep -qE "[:.]$1->" && return 0
   return 1
 }
-porta_do_album() {    # a porta está sendo usada pelo próprio serviço album?
-  systemctl is-active --quiet album 2>/dev/null && ss -ltnpH 2>/dev/null | grep -E "[:.]$1\s" | grep -q python
+porta_do_album() {    # a porta é do processo do serviço "album"?
+  local pid; pid=$(systemctl show -p MainPID --value album 2>/dev/null || true)
+  [ -n "$pid" ] && [ "$pid" != 0 ] && ss -ltnpH 2>/dev/null | grep -E "[:.]$1\s" | grep -q "pid=$pid,"
 }
 porta_livre() { ! porta_escutando "$1" && ! porta_em_config "$1"; }
 
@@ -155,56 +156,11 @@ for i in 1 2 3 4 5 6; do curl -fsS "http://127.0.0.1:$PORTA/api/state" >/dev/nul
 curl -fsS "http://127.0.0.1:$PORTA/api/state" >/dev/null || { echo "!! O app não respondeu na porta $PORTA:"; journalctl -u album -n 30 --no-pager; exit 1; }
 echo "==> App respondendo em 127.0.0.1:$PORTA"
 
-# ---------- 7. subdomínio -> porta (proxy reverso)
-if [ "$WEB" = nginx ]; then
-cat > /etc/nginx/sites-available/album <<EOF
-# $DOMINIO -> Álbum de Fotos (porta $PORTA)
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $DOMINIO;
-    client_max_body_size 2g;
-    location / {
-        proxy_pass http://127.0.0.1:$PORTA;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_read_timeout 600s;
-    }
-}
-EOF
-  ln -sf /etc/nginx/sites-available/album /etc/nginx/sites-enabled/album
-  nginx -t && systemctl reload nginx
-  CERT="--nginx"
-elif [ "$WEB" = apache ]; then
-  a2enmod proxy proxy_http headers >/dev/null
-cat > /etc/apache2/sites-available/album.conf <<EOF
-# $DOMINIO -> Álbum de Fotos (porta $PORTA)
-<VirtualHost *:80>
-    ServerName $DOMINIO
-    ProxyPreserveHost On
-    ProxyPass / http://127.0.0.1:$PORTA/ flushpackets=on
-    ProxyPassReverse / http://127.0.0.1:$PORTA/
-    ProxyTimeout 600
-</VirtualHost>
-EOF
-  a2ensite album >/dev/null && apache2ctl configtest && systemctl reload apache2
-  CERT="--apache"
-else
-  CERT=""
-  echo "!! A porta 80 é usada por outro programa. Aponte $DOMINIO para http://127.0.0.1:$PORTA nele."
-fi
+# ---------- 7. proxy reverso album.m3d.pro -> porta + HTTPS (script dedicado)
+bash "$ORIGEM/deploy/proxy_album.sh" --dominio "$DOMINIO" ${EMAIL:+--email "$EMAIL"} || \
+  echo "!! Ajuste o proxy e rode de novo: sudo bash deploy/proxy_album.sh"
 
-# ---------- 8. HTTPS e firewall
-if [ -n "$CERT" ]; then
-  if [ -n "$EMAIL" ]; then M="-m $EMAIL"; else M="--register-unsafely-without-email"; fi
-  certbot $CERT -d "$DOMINIO" --non-interactive --agree-tos $M --redirect \
-    || echo "!! HTTPS falhou. Confira se o DNS de $DOMINIO aponta para esta VPS e rode: certbot $CERT -d $DOMINIO"
-fi
+# ---------- 8. firewall da porta interna
 if command -v ufw >/dev/null && ufw status | grep -q active; then
   ufw allow 'Nginx Full' >/dev/null 2>&1 || ufw allow 'Apache Full' >/dev/null 2>&1 || true
   if [ "$EXPOR" = 1 ]; then ufw allow "$PORTA/tcp" >/dev/null; else ufw deny "$PORTA/tcp" >/dev/null 2>&1 || true; fi
@@ -214,5 +170,5 @@ echo
 echo "Pronto!"
 echo "  https://$DOMINIO   ->  porta interna $PORTA"
 [ "$EXPOR" = 1 ] && echo "  Acesso direto:  http://$DOMINIO:$PORTA  (sem HTTPS)"
-echo "  Fotos (somente leitura): $MIDIA"
+echo "  Fotos: $MIDIA"
 echo "  Configuração: $ENV_FILE  |  Logs: journalctl -u album -f  |  Reiniciar: systemctl restart album"
