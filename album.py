@@ -53,6 +53,9 @@ DEFAULTS = {
     'thumb_size': '360',
     'organize_pattern': '{Y}/{m}',
     'organize_dest': '',
+    'upload_policy': 'all',              # quem pode enviar: off | admin | all
+    'upload_pattern': 'Enviadas/{Y}/{m}', # subpasta (dentro da pasta de mídia) onde os envios são gravados
+    'upload_max_mb': '2048',
 }
 PREF_DEFAULTS = {'theme': 'dark', 'grid': 'm', 'group_by': 'month', 'sort': 'desc',
                  'slideshow': '4', 'show_names': '0'}
@@ -949,6 +952,7 @@ def r_state(h):
         'scan': APP.scan_status if u else None,
         'default_dir': (APP.root() or default_media_dir() or '') if APP.no_users() else None,
         'mac_library': bool(photoslibrary_of(APP.root())) if APP.root() else False,
+        'upload': upload_info(u) if u else None,
     })
 
 
@@ -1163,6 +1167,132 @@ def r_fav(h):
     h.send_json({'ok': True})
 
 
+# ---------------------------------------------------------------- rotas: envio de fotos (upload)
+MESES_PASTA = ['01-Janeiro', '02-Fevereiro', '03-Março', '04-Abril', '05-Maio', '06-Junho', '07-Julho',
+               '08-Agosto', '09-Setembro', '10-Outubro', '11-Novembro', '12-Dezembro']
+
+
+def safe_name(n):
+    n = os.path.basename((n or '').replace('\\', '/')).strip()
+    n = re.sub(r'[^\w.\- ()]+', '_', n).strip(' .')
+    base, ext = os.path.splitext(n or 'arquivo')
+    return (base[:140] or 'arquivo') + ext.lower()[:10]
+
+
+def upload_allowed(user):
+    pol = APP.cfg('upload_policy')
+    return bool(user) and (pol == 'all' or (pol == 'admin' and user['role'] == 'admin'))
+
+
+def upload_problem():
+    """Motivo pelo qual não dá para gravar envios na pasta de mídia ('' = tudo certo)."""
+    root = APP.root()
+    if not root or not os.path.isdir(root):
+        return 'A pasta de mídia não está configurada.'
+    if photoslibrary_of(root):
+        return 'A biblioteca do app Fotos do Mac é somente leitura. Para enviar fotos, escolha outra pasta em Configurações → Biblioteca.'
+    if not os.access(root, os.W_OK):
+        return 'O álbum não tem permissão de escrita na pasta de mídia (na VPS: sudo bash deploy/criar_pasta_albuns.sh).'
+    return ''
+
+
+def upload_info(user):
+    return {'allowed': upload_allowed(user), 'error': upload_problem() if upload_allowed(user) else '',
+            'max_mb': int(APP.cfg('upload_max_mb') or 2048), 'pattern': APP.cfg('upload_pattern')}
+
+
+def same_content(a, b):
+    if os.path.getsize(a) != os.path.getsize(b):
+        return False
+    ha, hb = hashlib.sha1(), hashlib.sha1()
+    for path, hh in ((a, ha), (b, hb)):
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                hh.update(chunk)
+    return ha.digest() == hb.digest()
+
+
+@route('POST', '/api/upload')
+def r_upload(h):
+    h.close_connection = True   # em caso de erro antes de ler o corpo, não reaproveitar a conexão
+    if not upload_allowed(h.user):
+        raise ApiError(403, 'Você não tem permissão para enviar fotos.')
+    prob = upload_problem()
+    if prob:
+        raise ApiError(400, prob)
+    name = safe_name(h.qs.get('name'))
+    ext = os.path.splitext(name)[1].lower()
+    kind = 'image' if ext in IMG_EXT else 'video' if ext in VID_EXT else None
+    if not kind:
+        raise ApiError(415, f'Tipo de arquivo não suportado: {name}')
+    size = int(h.headers.get('Content-Length') or 0)
+    if size <= 0:
+        raise ApiError(400, 'Arquivo vazio.')
+    if size > int(APP.cfg('upload_max_mb') or 2048) * 1048576:
+        raise ApiError(413, f'Arquivo maior que o limite de {APP.cfg("upload_max_mb")} MB.')
+    alb = album_editable(h.qs['album'], h.user) if h.qs.get('album') else None
+    root = APP.root()
+    tmpdir = os.path.join(root, '.album_envio')
+    os.makedirs(tmpdir, exist_ok=True)
+    tmp = os.path.join(tmpdir, secrets.token_hex(8) + ext)
+    try:
+        left = size
+        with open(tmp, 'wb') as f:
+            while left > 0:
+                chunk = h.rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left:
+            raise ApiError(400, 'O envio foi interrompido.')
+        h.close_connection = False
+        try:
+            mt = float(h.qs.get('mtime') or 0) / 1000
+            if 315532800 < mt < time.time() + 86400:
+                os.utime(tmp, (mt, mt))
+        except ValueError:
+            pass
+        taken, src = extract_date(tmp, kind, name, os.stat(tmp).st_mtime)
+        y, m, d = taken[0:4], taken[5:7], taken[8:10]
+        sub = APP.cfg('upload_pattern') or 'Enviadas/{Y}/{m}'
+        for k, v in (('{Y}', y), ('{y}', y[2:]), ('{m}', m), ('{d}', d), ('{M}', MESES_PASTA[int(m) - 1]),
+                     ('{u}', safe_name(h.user['username']))):
+            sub = sub.replace(k, v)
+        parts = [safe_name(x) for x in re.split(r'[\\/]+', sub) if x and x not in ('.', '..')]
+        dest_dir = os.path.join(root, *parts)
+        os.makedirs(dest_dir, exist_ok=True)
+        target = os.path.join(dest_dir, name)
+        base, _ = os.path.splitext(target)
+        n, dup = 1, False
+        while os.path.exists(target):
+            if same_content(target, tmp):
+                dup = True
+                break
+            target = f'{base}_{n}{ext}'
+            n += 1
+        if dup:
+            os.remove(tmp)
+        else:
+            os.replace(tmp, target)
+        rel = os.path.relpath(target, root).replace(os.sep, '/')
+        st = os.stat(target)
+        APP.db.x('INSERT OR IGNORE INTO media(path, name, kind, size, mtime, taken, src, added) VALUES(?,?,?,?,?,?,?,?)',
+                 (rel, os.path.basename(target), kind, st.st_size, st.st_mtime, taken, src, now()))
+        r = APP.db.q('SELECT id, kind, taken, name, path FROM media WHERE path=?', (rel,), one=True)
+        if alb:
+            APP.db.x('INSERT OR IGNORE INTO album_items VALUES(?,?,?)', (alb['id'], r['id'], now()))
+        if not dup:
+            APP.log(h.user['username'], 'envio', rel + (f" → álbum {alb['name']}" if alb else ''))
+        h.send_json({'id': r['id'], 'duplicate': dup, 'path': rel, 'taken': r['taken']})
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------- rotas: álbuns
 @route('GET', '/api/albums')
 def r_albums(h):
@@ -1255,7 +1385,9 @@ def r_cfg_save(h):
             if not os.path.isdir(v):
                 raise ApiError(400, 'A pasta de mídia não existe.')
             v = os.path.abspath(v)
-        if k in ('scan_interval', 'thumb_size'):
+        if k == 'upload_policy' and v not in ('off', 'admin', 'all'):
+            raise ApiError(400, 'Valor inválido para quem pode enviar.')
+        if k in ('scan_interval', 'thumb_size', 'upload_max_mb'):
             try:
                 v = str(int(v))
             except ValueError:
@@ -1628,6 +1760,7 @@ main{padding:calc(var(--top) + 6px) 22px 110px calc(var(--side) + 22px);min-heig
 .empty{text-align:center;color:var(--mut);padding:90px 20px}
 .empty .i{width:52px;height:52px;opacity:.45;margin-bottom:10px}
 .empty h3{color:var(--fg);margin:0 0 6px}
+.empty .btn .i{width:18px;height:18px;opacity:1;margin:0}
 .albums-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:16px;padding-top:14px}
 .acard{border:0;background:transparent;text-align:left;padding:0}
 .acard .cv{aspect-ratio:1;border-radius:14px;overflow:hidden;background:var(--bg3);display:grid;place-items:center;color:var(--mut);margin-bottom:8px}
@@ -1636,6 +1769,25 @@ main{padding:calc(var(--top) + 6px) 22px 110px calc(var(--side) + 22px);min-heig
 .acard b{display:block}
 .acard small{color:var(--mut)}
 /* barra de seleção */
+/* envio */
+.drop{position:fixed;inset:0;z-index:150;background:color-mix(in srgb,var(--bg) 70%,transparent);backdrop-filter:blur(6px);display:grid;place-items:center;padding:24px;pointer-events:none;animation:fade .12s}
+.drop>div{border:3px dashed var(--acc);border-radius:24px;padding:48px 40px;text-align:center;background:var(--bg2);max-width:520px;width:100%;box-shadow:0 30px 80px #0008}
+.drop .i{width:54px;height:54px;color:var(--acc);margin-bottom:10px}
+.drop b{display:block;font-size:22px;margin-bottom:6px}
+.drop span{color:var(--mut)}
+.uppanel{position:fixed;right:16px;bottom:16px;width:360px;max-width:calc(100vw - 20px);background:var(--bg2);border:1px solid var(--line);border-radius:14px;box-shadow:0 16px 50px #000a;z-index:60;overflow:hidden}
+.uphead{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 14px;border-bottom:1px solid var(--line)}
+.uphead b{flex:1;font-size:13.5px}
+.uphead .icon{width:30px;height:30px}
+.uptot{height:3px;background:var(--bg3)}.uptot i{display:block;height:100%;background:var(--acc);width:0;transition:width .2s}
+.uplist{max-height:280px;overflow:auto}
+.uprow{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:8px 14px;border-bottom:1px solid var(--line);font-size:12.5px}
+.uprow:last-child{border:0}
+.uprow .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.uprow .s{color:var(--mut);font-size:12px}.uprow .s.ok{color:var(--ok)}.uprow .s.er{color:var(--danger)}
+.uprow .bar{grid-column:1/-1;height:3px;background:var(--bg3);border-radius:9px;overflow:hidden}.uprow .bar i{display:block;height:100%;background:var(--acc)}
+.uppanel.min .uplist{display:none}
+body:has(#upPanel:not(.hidden)) #toasts{bottom:auto;top:calc(var(--top) + 12px)}
 .selbar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:8px;display:flex;gap:6px;align-items:center;box-shadow:0 14px 44px #0009;z-index:40;max-width:calc(100vw - 20px);overflow-x:auto}
 .selbar b{padding:0 8px 0 10px;white-space:nowrap}
 /* visualizador */
@@ -1756,6 +1908,7 @@ table.t{width:100%;border-collapse:collapse;font-size:13px}
  #toasts{left:16px;right:16px;bottom:80px}
 }
 @media (min-width:861px){#menuBtn{display:none}}
+@media (max-width:860px){#upBtn span{display:none}#upBtn{padding:8px}.uppanel{right:10px;left:10px;width:auto;bottom:10px}}
 </style>
 </head>
 <body>
@@ -1768,6 +1921,8 @@ table.t{width:100%;border-collapse:collapse;font-size:13px}
     <div class="search"><span id="qIc"></span><input id="q" type="search" placeholder="Buscar…" title="Buscar por nome de arquivo ou pasta" autocomplete="off"></div>
     <div class="tsp"></div>
     <div class="scan hidden" id="scanInd"></div>
+    <button class="btn primary sm hidden" id="upBtn" title="Enviar fotos e vídeos (ou arraste para a janela)"></button>
+    <input type="file" id="upIn" multiple accept="image/*,video/*,.heic,.heif,.mov,.mkv" class="hidden">
     <button class="btn ghost sm" id="selBtn"></button>
     <div class="user"><button class="avatar" id="userBtn"></button><div class="menu hidden" id="userMenu"></div></div>
   </header>
@@ -1802,6 +1957,8 @@ table.t{width:100%;border-collapse:collapse;font-size:13px}
   <div class="vstrip" id="vStrip"></div>
 </div>
 
+<div id="drop" class="drop hidden"><div><span id="dropIc"></span><b>Solte para enviar</b><span id="dropTo"></span></div></div>
+<div id="upPanel" class="uppanel hidden"><div class="uphead"><b id="upTitle"></b><button class="icon" id="upMin" title="Minimizar"></button><button class="icon" id="upX" title="Fechar / cancelar"></button></div><div class="uptot"><i id="upBar"></i></div><div class="uplist" id="upList"></div></div>
 <div id="modalRoot"></div>
 <div id="toasts"></div>
 
@@ -1832,7 +1989,8 @@ const IC={
  sort:'M3 6h13M3 12h9M3 18h5M18 8v12M15 17l3 3 3-3', sortup:'M3 6h5M3 12h9M3 18h13M18 16V4M15 7l3-3 3 3',
  edit:'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z', share:'M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13',
  lock:'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4', loader:'M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8',
- home:'M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'
+ home:'M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+ upload:'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12', minus:'M5 12h14'
 };
 const ic=(n,c='')=>`<svg class="i ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${IC[n]}"/></svg>`;
 const PH='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#2a2a2e"/><path d="M9 7l8 5-8 5z" fill="#777"/></svg>');
@@ -1926,7 +2084,7 @@ function renderLogin(st){
 
 /* ---------- app ---------- */
 function startApp(st){
-  S.me=st.user; S.prefs=st.prefs; S.scanFin=st.scan?st.scan.finished:0;
+  S.me=st.user; S.prefs=st.prefs; S.scanFin=st.scan?st.scan.finished:0; S.upload=st.upload;
   $('#auth').classList.add('hidden'); $('#app').classList.remove('hidden');
   $('#brand').innerHTML=`<div class="logo">${ic('image')}</div><span>${esc(S.title)}</span>`;
   $('#menuBtn').innerHTML=ic('menu'); const qi=$('#qIc'); if(qi) qi.outerHTML=ic('search');
@@ -1934,6 +2092,7 @@ function startApp(st){
   $('#userBtn').textContent=S.me.username[0];
   $('#userMenu').innerHTML=`<div class="who"><b>${esc(S.me.username)}</b>${S.me.role==='admin'?'Administrador':'Usuário'}</div>
    <button data-a="settings">${ic('settings')} Configurações</button>${S.me.role==='admin'?`<button data-a="scan">${ic('refresh')} Escanear agora</button>`:''}<button data-a="logout">${ic('logout')} Sair</button>`;
+  $('#upBtn').innerHTML=ic('upload')+'<span>Enviar</span>'; $('#upBtn').classList.toggle('hidden',!(S.upload&&S.upload.allowed));
   applyPrefs(); bindApp(); refreshAll(); pollScan();
 }
 function applyPrefs(){
@@ -1961,6 +2120,7 @@ function bindApp(){
   $('#selBar').onclick=selAction;
   $('#viewHead').onclick=headClick;
   bindViewer();
+  bindUpload();
   addEventListener('resize',()=>applyPrefs());
   matchMedia('(prefers-color-scheme: light)').addEventListener('change',applyPrefs);
   document.addEventListener('keydown',keys);
@@ -2056,7 +2216,10 @@ function renderGrid(){
   const em=$('#empty');
   if(!S.items.length){
     const lib=(S.tl&&S.tl.total)||0; let msg;
-    if(!lib) msg=`<h3>Nenhuma foto ou vídeo ainda</h3><p>${S.me.role==='admin'?'Defina a pasta de mídia em Configurações → Biblioteca, ou aguarde o escaneamento.':'O administrador ainda não adicionou mídias.'}</p>${S.me.role==='admin'?`<button class="btn primary" onclick="openSettings('lib')">${ic('folder')} Configurar biblioteca</button>`:''}`;
+    const upHint=canUpload()?`<p><button class="btn primary" onclick="$('#upIn').click()">${ic('upload')} Enviar fotos</button></p><p class="note">ou arraste fotos e pastas para esta janela</p>`:'';
+    if(S.view==='album'&&canUpload()&&uploadAlbum()) msg='<h3>Álbum vazio</h3><p>Arraste fotos para cá: elas são enviadas e entram neste álbum.</p>'+upHint;
+    else if(!lib&&upHint) msg=`<h3>Nenhuma foto ou vídeo ainda</h3>${upHint}`;
+    else if(!lib) msg=`<h3>Nenhuma foto ou vídeo ainda</h3>`+`<p>${S.me.role==='admin'?'Defina a pasta de mídia em Configurações → Biblioteca, ou aguarde o escaneamento.':'O administrador ainda não adicionou mídias.'}</p>${S.me.role==='admin'?`<button class="btn primary" onclick="openSettings('lib')">${ic('folder')} Configurar biblioteca</button>`:''}`;
     else if(S.view==='fav') msg='<h3>Sem favoritos</h3><p>Toque no coração ao ver uma foto para guardá-la aqui.</p>';
     else if(S.view==='album') msg='<h3>Álbum vazio</h3><p>Selecione fotos na galeria e use “Álbum” para adicioná-las.</p>';
     else msg='<h3>Nada encontrado</h3><p>Tente outro filtro ou busca.</p>';
@@ -2288,6 +2451,82 @@ function keys(e){
   if((e.ctrlKey||e.metaKey)&&e.key==='a'&&!$('.mback')&&S.items.length){ e.preventDefault(); S.items.forEach(it=>S.sel.add(it[0])); S.selecting=true; syncSel() }
 }
 
+/* ---------- envio (drag and drop + botão) ---------- */
+const UP={q:[],active:0,max:3,changed:false,raf:0};
+const EXT_OK=/\.(jpe?g|jpe|png|gif|webp|bmp|avif|heic|heif|tiff?|mp4|m4v|mov|webm|ogv|mkv|3gp|avi|mts|m2ts|wmv)$/i;
+const canUpload=()=>!!(S.upload&&S.upload.allowed);
+function uploadAlbum(){ if(S.view!=='album')return null; const a=S.albums.find(x=>x.id==S.album); return a&&a.can_edit?a:null }
+const fmtMB=b=>b>=1073741824?(b/1073741824).toFixed(1)+' GB':(b/1048576).toFixed(1)+' MB';
+function bindUpload(){
+  $('#upBtn').onclick=()=>{ if(S.upload&&S.upload.error) return toast(S.upload.error,'err'); $('#upIn').click() };
+  $('#upIn').onchange=e=>{ addFiles([...e.target.files]); e.target.value='' };
+  $('#dropIc').innerHTML=ic('upload'); $('#upMin').innerHTML=ic('minus'); $('#upX').innerHTML=ic('x');
+  $('#upMin').onclick=()=>$('#upPanel').classList.toggle('min');
+  $('#upX').onclick=async()=>{ const pend=UP.q.filter(j=>j.st==='fila'||j.st==='enviando').length;
+    if(pend&&!await confirmBox(`Cancelar ${pend} envio(s) em andamento?`,'Cancelar envios',true))return;
+    UP.q.forEach(j=>{ if(j.st==='fila')j.st='cancelado'; if(j.x)j.x.abort() }); UP.q=[]; $('#upPanel').classList.add('hidden') };
+  let depth=0; const hasFiles=e=>e.dataTransfer&&[...e.dataTransfer.types].includes('Files');
+  const active=()=>!$('#app').classList.contains('hidden')&&$('#viewer').classList.contains('hidden');
+  addEventListener('dragenter',e=>{ if(!hasFiles(e)||!active())return; e.preventDefault(); depth++;
+    if(!canUpload())return; const a=uploadAlbum();
+    $('#dropTo').textContent=S.upload.error?S.upload.error:a?`As fotos entram no álbum “${a.name}”`:`Serão organizadas por data em ${S.upload.pattern.replace('{Y}','AAAA').replace('{m}','MM').replace('{d}','DD')}`;
+    $('#drop').classList.remove('hidden') });
+  addEventListener('dragover',e=>{ if(!hasFiles(e))return; e.preventDefault(); e.dataTransfer.dropEffect=canUpload()&&active()?'copy':'none' });
+  addEventListener('dragleave',e=>{ if(!hasFiles(e))return; depth=Math.max(0,depth-1); if(!depth)$('#drop').classList.add('hidden') });
+  addEventListener('drop',async e=>{ if(!hasFiles(e))return; e.preventDefault(); depth=0; $('#drop').classList.add('hidden');
+    if(!active())return; if(!canUpload())return toast('Você não tem permissão para enviar fotos.','err'); if(S.upload.error)return toast(S.upload.error,'err');
+    addFiles(await filesFromDrop(e.dataTransfer)) });
+  addEventListener('beforeunload',e=>{ if(UP.q.some(j=>j.st==='fila'||j.st==='enviando')){e.preventDefault();e.returnValue=''} });
+}
+async function filesFromDrop(dt){
+  const entries=[...(dt.items||[])].filter(i=>i.kind==='file').map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
+  if(!entries.length) return [...dt.files];
+  const out=[]; const walk=async en=>{
+    if(en.isFile) out.push(await new Promise((res,rej)=>en.file(res,rej)));
+    else if(en.isDirectory){ const r=en.createReader(); let b; do{ b=await new Promise((res,rej)=>r.readEntries(res,rej)); for(const c of b) await walk(c) }while(b.length) } };
+  for(const en of entries){ try{ await walk(en) }catch(e){} }
+  return out;
+}
+function addFiles(files){
+  if(!files.length)return; const a=uploadAlbum(), max=(S.upload.max_mb||2048)*1048576; let skip=0, big=0;
+  for(const f of files){ if(f.name.startsWith('.')||!EXT_OK.test(f.name)){skip++;continue} if(f.size>max){big++;continue} UP.q.push({f,alb:a?a.id:null,st:'fila',p:0}) }
+  if(skip) toast(`${skip} arquivo(s) ignorado(s): só fotos e vídeos são aceitos`,'err');
+  if(big) toast(`${big} arquivo(s) acima do limite de ${S.upload.max_mb} MB`,'err');
+  $('#upPanel').classList.remove('hidden','min'); renderUp(); pump();
+}
+function pump(){
+  while(UP.active<UP.max){ const j=UP.q.find(x=>x.st==='fila'); if(!j)break; sendFile(j) }
+  if(!UP.active&&UP.q.length&&!UP.q.some(x=>x.st==='fila')) finishUp();
+}
+function sendFile(j){
+  j.st='enviando'; UP.active++; const x=new XMLHttpRequest(); j.x=x;
+  const q=new URLSearchParams({name:j.f.name,mtime:j.f.lastModified||0}); if(j.alb)q.set('album',j.alb);
+  x.open('POST','/api/upload?'+q); x.setRequestHeader('Content-Type','application/octet-stream');
+  x.upload.onprogress=e=>{ if(e.lengthComputable){ j.p=e.loaded/e.total; renderUpSoon() } };
+  x.onload=()=>{ let d={}; try{d=JSON.parse(x.responseText)}catch(e){}
+    if(x.status===200){ j.st=d.duplicate?'dup':'ok'; j.p=1; UP.changed=true } else { j.st='erro'; j.err=d.error||('Erro '+x.status) } fin(j) };
+  x.onerror=()=>{ j.st='erro'; j.err='Falha de conexão'; fin(j) };
+  x.onabort=()=>{ j.st='cancelado'; fin(j) };
+  x.send(j.f);
+}
+function fin(j){ UP.active--; j.x=null; renderUp(); pump() }
+async function finishUp(){
+  const c=k=>UP.q.filter(j=>j.st===k).length, ok=c('ok'), dup=c('dup'), er=c('erro');
+  if(ok||dup) toast(`${ok} enviado(s)${dup?` · ${dup} já existia(m)`:''}${er?` · ${er} com erro`:''}`,er?'err':'ok'); else if(er) toast(`${er} envio(s) com erro`,'err');
+  if(UP.changed){ UP.changed=false; await refreshAll(true) }
+  if(!er) setTimeout(()=>{ if(!UP.q.some(j=>j.st==='fila'||j.st==='enviando')){ UP.q=[]; $('#upPanel').classList.add('hidden') } },4000);
+}
+function renderUpSoon(){ if(!UP.raf) UP.raf=requestAnimationFrame(()=>{UP.raf=0;renderUp()}) }
+function renderUp(){
+  const q=UP.q, tot=q.reduce((a,j)=>a+j.f.size,0)||1, sent=q.reduce((a,j)=>a+j.f.size*(j.st==='ok'||j.st==='dup'?1:j.p),0);
+  const pend=q.filter(j=>j.st==='fila'||j.st==='enviando').length, done=q.filter(j=>j.st==='ok'||j.st==='dup').length;
+  $('#upTitle').textContent=pend?`Enviando ${done+1} de ${q.length} · ${Math.round(sent*100/tot)}% de ${fmtMB(tot)}`:`Envio concluído: ${done} de ${q.length}`;
+  $('#upBar').style.width=(sent*100/tot)+'%';
+  const lab={fila:'na fila',enviando:'',ok:'✓ enviado',dup:'já existia',erro:'erro',cancelado:'cancelado'};
+  const rows=[...q.filter(j=>j.st==='erro'),...q.filter(j=>j.st==='enviando'),...q.filter(j=>j.st==='fila').slice(0,20),...q.filter(j=>j.st==='ok'||j.st==='dup').slice(-15).reverse()];
+  $('#upList').innerHTML=rows.map(j=>`<div class="uprow"><span class="nm" title="${esc(j.f.name)}">${esc(j.f.name)}</span><span class="s ${j.st==='ok'||j.st==='dup'?'ok':j.st==='erro'?'er':''}">${j.st==='enviando'?Math.round(j.p*100)+'%':lab[j.st]}</span>${j.st==='enviando'?`<div class="bar"><i style="width:${j.p*100}%"></i></div>`:''}${j.err?`<span class="s er" style="grid-column:1/-1">${esc(j.err)}</span>`:''}</div>`).join('');
+}
+
 /* ---------- configurações ---------- */
 const seg=(k,opts,cur)=>`<div class="seg">${opts.map(([v,l])=>`<button data-pref="${k}" data-val="${v}" class="${cur===v?'on':''}">${l}</button>`).join('')}</div>`;
 const sw=(attr,on)=>`<label class="switch"><input type="checkbox" ${attr} ${on?'checked':''}><span></span></label>`;
@@ -2327,10 +2566,18 @@ const TABS={
   b.innerHTML=`<form id="fG"><label class="f"><span>Nome do álbum</span><input name="app_title" value="${esc(c.app_title)}" maxlength="60"></label>
    <div class="srow"><div class="l"><b>Permitir cadastro de novos usuários</b><small>Qualquer pessoa com acesso ao endereço poderá criar uma conta</small></div>${sw('name="allow_registration"',c.allow_registration==='1')}</div>
    <div class="srow"><div class="l"><b>Tamanho das miniaturas (px)</b><small>Maior = mais nítido, ocupa mais espaço</small></div><input name="thumb_size" type="number" min="120" max="800" step="20" style="width:100px" value="${esc(c.thumb_size)}"></div>
+   <h3 style="font-size:15px;margin:20px 0 4px">Envio de fotos (arrastar e soltar)</h3>
+   <div class="srow"><div class="l"><b>Quem pode enviar</b><small>Botão “Enviar” e arrastar fotos/pastas para a janela</small></div>${seg('upload_policy',[['off','Ninguém'],['admin','Administradores'],['all','Todos']],c.upload_policy)}</div>
+   <label class="f" style="margin-top:12px"><span>Pasta dos envios, dentro da pasta de mídia — {Y} ano · {m} mês · {M} mês por extenso · {d} dia · {u} usuário</span><input name="upload_pattern" class="mono" value="${esc(c.upload_pattern)}"></label>
+   <div class="srow"><div class="l"><b>Tamanho máximo por arquivo (MB)</b></div><input name="upload_max_mb" type="number" min="1" max="20480" style="width:110px" value="${esc(c.upload_max_mb)}"></div>
+   ${S.upload&&S.upload.error?`<div class="box note noc">${esc(S.upload.error)}</div>`:''}
    <div class="mfoot"><button class="btn primary">Salvar</button></div></form>
    <div class="box note">Dados do app: <span class="mono">${esc(d.data_dir)}</span><br>Versão ${esc(S.version||'')}</div>`;
-  $('#fG',b).onsubmit=async e=>{e.preventDefault(); const f=e.target; try{ await api('/api/admin/config',{body:{app_title:f.app_title.value,allow_registration:f.allow_registration.checked?'1':'0',thumb_size:f.thumb_size.value}});
-   S.title=f.app_title.value; document.title=S.title; $('#brand span').textContent=S.title; toast('Configurações salvas','ok') }catch(er){toast(er.message,'err')}};
+  let pol=c.upload_policy;
+  b.onclick=e=>{ const x=e.target.closest('[data-pref=upload_policy]'); if(!x)return; pol=x.dataset.val; $$('[data-pref=upload_policy]',b).forEach(y=>y.classList.toggle('on',y===x)) };
+  $('#fG',b).onsubmit=async e=>{e.preventDefault(); const f=e.target; try{ await api('/api/admin/config',{body:{app_title:f.app_title.value,allow_registration:f.allow_registration.checked?'1':'0',thumb_size:f.thumb_size.value,upload_policy:pol,upload_pattern:f.upload_pattern.value,upload_max_mb:f.upload_max_mb.value}});
+   S.title=f.app_title.value; document.title=S.title; $('#brand span').textContent=S.title;
+   const st=await api('/api/state'); S.upload=st.upload; $('#upBtn').classList.toggle('hidden',!canUpload()); toast('Configurações salvas','ok') }catch(er){toast(er.message,'err')}};
  },
  async lib(b){ b.onclick=null; const d=await api('/api/admin/config'), c=d.config;
   const iv=[['0','Desligado'],['60','A cada 1 min'],['300','A cada 5 min'],['900','A cada 15 min'],['3600','A cada 1 hora'],['21600','A cada 6 horas']];

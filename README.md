@@ -65,6 +65,17 @@ Fotos: jpg, png, gif, webp, bmp, avif, heic*, tif*  ·  Vídeos: mp4, mov, m4v, 
 
 Por padrão, o app só aceita conexões do próprio computador. Com `--lan`, qualquer pessoa da rede pode abrir a página. Por isso, desligue o "cadastro aberto" em Configurações → Geral se não quiser novas contas. Os arquivos só são servidos a usuários logados.
 
+## Enviar fotos (arrastar e soltar)
+
+- **No computador:** arraste fotos, vídeos ou **pastas inteiras** para qualquer ponto da janela do álbum. Também dá para usar o botão **Enviar**.
+- **No celular:** toque em **Enviar** e escolha fotos da galeria ou da câmera.
+- Cada arquivo mostra o progresso, e são enviados até 3 arquivos ao mesmo tempo. Os envios podem ser cancelados.
+- **Organização por data:** os arquivos vão para `Enviadas/AAAA/MM` dentro da pasta de mídia. A data vem do EXIF, ou da data original do arquivo. O padrão da pasta pode ser trocado em *Configurações → Geral* (`{Y}` ano, `{m}` mês, `{M}` mês por extenso, `{d}` dia, `{u}` usuário).
+- **Direto num álbum:** com um álbum aberto, os arquivos soltos entram nele.
+- **Sem duplicatas:** se o mesmo arquivo (mesmo conteúdo) for enviado de novo, ele é reconhecido e não é duplicado.
+- **Quem pode enviar:** ninguém, só administradores ou todos (*Configurações → Geral*). O limite padrão é de 2 GB por arquivo.
+- **Pastas somente leitura:** a biblioteca do app Fotos do Mac e outras pastas sem permissão de escrita não recebem envios, e o álbum explica o motivo. Na VPS, use a pasta comum (`deploy/criar_pasta_albuns.sh`), que já tem permissão de escrita.
+
 ## Instalar na VPS (album.m3d.pro)
 
 O app roda numa **porta própria, acima de 1024, que nenhum outro serviço da VPS usa**. O subdomínio `album.m3d.pro` chega pelo Nginx ou Apache (portas 80/443, com HTTPS), que repassa as requisições para essa porta.

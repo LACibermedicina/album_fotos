@@ -119,6 +119,7 @@ apache)
     ProxyPass / http://127.0.0.1:$PORTA/ flushpackets=on
     ProxyPassReverse / http://127.0.0.1:$PORTA/
     ProxyTimeout 600
+    LimitRequestBody 0
 </VirtualHost>
 EOF
   [ -f /etc/apache2/sites-available/album-le-ssl.conf ] && sed -i -E "s#127\.0\.0\.1:[0-9]+/#127.0.0.1:$PORTA/#g" /etc/apache2/sites-available/album-le-ssl.conf
