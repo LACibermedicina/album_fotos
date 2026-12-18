@@ -10,8 +10,23 @@ Um álbum de fotos e vídeos que roda no seu computador. Ele lê uma pasta que v
    - Miniaturas de vídeos: instale o **ffmpeg** e coloque-o no PATH.
 3. Abra o app:
    - **Windows:** clique duas vezes em `iniciar.bat`
-   - **macOS / Linux:** rode `./iniciar.sh` (ou `python3 album.py`)
+   - **macOS:** clique duas vezes em `iniciar.command`
+   - **Linux:** rode `./iniciar.sh` (ou `python3 album.py`)
 4. O navegador abre em `http://127.0.0.1:8765`. Na primeira tela, crie o administrador e escolha a pasta das fotos.
+
+### No Mac: biblioteca do app Fotos como padrão
+
+No macOS, o álbum usa automaticamente a **biblioteca do app Fotos** (`~/Pictures/Photos Library.photoslibrary`). Para abrir, clique duas vezes em `iniciar.command` ou rode `python3 album.py`.
+
+- **Permissão, feita uma vez:** em *Ajustes do Sistema → Privacidade e Segurança → Acesso Total ao Disco*, ative o **Terminal**. Sem isso, o macOS bloqueia a leitura da biblioteca, e o álbum avisa na tela.
+- **Nomes e datas originais:** o álbum lê o banco do Fotos (só uma cópia, sem tocar no original) e mostra `IMG_0001.HEIC`, `Praia.jpg` etc. com a data registrada pelo app.
+- **O que fica de fora:** fotos **ocultas**, as que estão na **lixeira** e os vídeos curtos das **Live Photos**.
+- **Favoritas:** as favoritas do Fotos formam o álbum compartilhado *"Favoritas do app Fotos"*, atualizado a cada escaneamento.
+- **HEIC:** as fotos do iPhone viram miniaturas e são exibidas pelo `sips`, que já vem no macOS. Não é preciso instalar nada.
+- **Segurança:** a biblioteca **nunca é alterada**. O organizador só permite *Copiar* para uma pasta fora dela, já com pastas por data e os nomes originais.
+- **iCloud:** se o Fotos estiver em *Otimizar Armazenamento do Mac*, os originais ficam na nuvem e não aparecem. Para ter todas as fotos, ative *Fotos → Ajustes → iCloud → Baixar Originais para este Mac*.
+
+Para usar outra pasta, rode `python3 album.py --dir /caminho` ou troque em *Configurações → Biblioteca*. Para voltar à biblioteca do Fotos, rode `python3 album.py --fotos-mac`.
 
 ### Opções de linha de comando
 
@@ -22,6 +37,7 @@ Um álbum de fotos e vídeos que roda no seu computador. Ele lê uma pasta que v
 | `--port 9000` | Muda a porta |
 | `--data PASTA` | Muda o local onde os dados do app ficam salvos |
 | `--no-browser` | Não abre o navegador automaticamente |
+| `--fotos-mac` | Usa a biblioteca do app Fotos do Mac como pasta de mídia |
 | `--porta-fixa` | Encerra com erro se a porta estiver ocupada, em vez de tentar a próxima |
 
 ## Recursos
@@ -122,7 +138,7 @@ Para enviar fotos: `scp -r MinhasFotos usuario@159.223.22.82:/srv/albuns/Famíli
 | Arquivo | Para que serve |
 |---|---|
 | `album.py` | O app inteiro (servidor + interface), sem dependências obrigatórias |
-| `iniciar.bat` / `iniciar.sh` | Abre o app no computador local |
+| `iniciar.bat` / `iniciar.command` / `iniciar.sh` | Abre o app no Windows / Mac / Linux |
 | `deploy/instalar_vps.sh` | Instalação na VPS com proxy reverso e HTTPS |
 | `deploy/proxy_album.sh` | Proxy reverso album.m3d.pro → porta interna livre, com testes e HTTPS |
 | `deploy/criar_pasta_albuns.sh` | Cria a pasta comum dos álbuns com permissões compartilhadas |

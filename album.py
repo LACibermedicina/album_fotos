@@ -17,7 +17,7 @@ Todos os dados (configurações, usuários, álbuns, favoritos, índice de mídi
 ficam em ./album_dados/album.db e são mantidos entre sessões e para todos os usuários.
 """
 import argparse, datetime, hashlib, hmac, io, json, mimetypes, os, re, secrets, shutil, socket
-import sqlite3, struct, subprocess, sys, threading, time, traceback, urllib.parse, webbrowser
+import sqlite3, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -32,6 +32,7 @@ except Exception:
     HAS_PIL = False
 
 FFMPEG = shutil.which('ffmpeg')
+SIPS = shutil.which('sips') if sys.platform == 'darwin' else None  # conversor nativo do macOS (HEIC etc.)
 VERSION = '1.0.0'
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
@@ -268,6 +269,86 @@ def extract_date(full, kind, name, mtime):
     return fmt_local(mtime), 'arquivo'
 
 
+# ---------------------------------------------------------------- app Fotos do Mac
+def mac_photos_library():
+    """Pacote da biblioteca do app Fotos do macOS (~/Pictures/*.photoslibrary) ou None."""
+    pics = os.path.expanduser('~/Pictures')
+    try:
+        cands = [os.path.join(pics, d) for d in os.listdir(pics) if d.endswith('.photoslibrary')]
+    except OSError:
+        return None
+    cands.sort(key=lambda p: (os.path.basename(p) != 'Photos Library.photoslibrary', p.lower()))
+    return cands[0] if cands else None
+
+
+def photos_originals(lib):
+    """Pasta dos arquivos originais dentro da biblioteca (macOS 10.15+: originals; antigos: Masters)."""
+    for sub in ('originals', 'Masters'):
+        p = os.path.join(lib, sub)
+        if os.path.isdir(p):
+            return p
+    return os.path.join(lib, 'originals')
+
+
+def photoslibrary_of(path):
+    """Se o caminho está dentro de um pacote .photoslibrary, devolve o pacote."""
+    p = os.path.abspath(path or '/')
+    while True:
+        if p.lower().endswith('.photoslibrary'):
+            return p
+        n = os.path.dirname(p)
+        if n == p:
+            return None
+        p = n
+
+
+def read_photos_db(lib):
+    """Lê o Photos.sqlite da biblioteca (numa cópia temporária, sem tocar no original).
+    Retorna {caminho_relativo_em_originals: (nome_original, data_local, oculta_ou_lixeira, favorita)}."""
+    src = os.path.join(lib, 'database', 'Photos.sqlite')
+    if not os.path.isfile(src):
+        return {}
+    tmpd = tempfile.mkdtemp(prefix='album_fotos_')
+    try:
+        for suf in ('', '-wal', '-shm'):
+            if os.path.exists(src + suf):
+                shutil.copy2(src + suf, os.path.join(tmpd, 'p.sqlite' + suf))
+        con = sqlite3.connect(os.path.join(tmpd, 'p.sqlite'))
+        tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        at = 'ZASSET' if 'ZASSET' in tabs else 'ZGENERICASSET' if 'ZGENERICASSET' in tabs else None
+        if not at:
+            return {}
+        cols = {r[1] for r in con.execute(f'PRAGMA table_info({at})')}
+        if 'ZFILENAME' not in cols:
+            return {}
+        col = lambda n, d='0': f'a.{n}' if n in cols else d
+        join, orig = '', 'NULL'
+        if 'ZADDITIONALASSETATTRIBUTES' in tabs:
+            acols = {r[1] for r in con.execute('PRAGMA table_info(ZADDITIONALASSETATTRIBUTES)')}
+            if {'ZORIGINALFILENAME', 'ZASSET'} <= acols:
+                join, orig = 'LEFT JOIN ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET = a.Z_PK', 'aa.ZORIGINALFILENAME'
+        sql = (f"SELECT {col('ZDIRECTORY', 'NULL')}, a.ZFILENAME, {orig}, {col('ZDATECREATED', 'NULL')}, "
+               f"{col('ZTRASHEDSTATE')}, {col('ZHIDDEN')}, {col('ZFAVORITE')} FROM {at} a {join}")
+        out = {}
+        for d, fn, on, dc, tr, hid, fav in con.execute(sql):
+            if not fn:
+                continue
+            taken = None
+            if dc is not None:
+                try:
+                    taken = fmt_local(float(dc) + 978307200)  # Core Data: segundos desde 2001-01-01 UTC
+                except Exception:
+                    pass
+            out[f'{d}/{fn}' if d else fn] = (on or None, taken, bool(tr) or bool(hid), bool(fav))
+        con.close()
+        return out
+    except Exception:
+        traceback.print_exc()
+        return {}
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- banco de dados
 class DB:
     def __init__(self, path):
@@ -307,6 +388,15 @@ class ApiError(Exception):
 def hash_pw(pw, salt=None):
     salt = salt or secrets.token_hex(16)
     return hashlib.pbkdf2_hmac('sha256', pw.encode('utf-8'), bytes.fromhex(salt), 200_000).hex(), salt
+
+
+def sips_convert(src, dst, size=None):
+    """Converte uma imagem para JPEG com o sips do macOS (lê HEIC sem precisar de Pillow)."""
+    cmd = [SIPS, '-s', 'format', 'jpeg', '-s', 'formatOptions', '85']
+    if size:
+        cmd += ['-Z', str(size)]
+    subprocess.run(cmd + [src, '--out', dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    return os.path.exists(dst) and os.path.getsize(dst) > 0
 
 
 def human_size(n):
@@ -404,7 +494,9 @@ class App:
                 excl = {x.strip().lower() for x in self.cfg('exclude_dirs').split(',') if x.strip()}
                 existing = {r['path']: (r['size'], r['mtime'], r['id'])
                             for r in self.db.q('SELECT id, path, size, mtime FROM media')}
-                seen, ins, upd = set(), [], []
+                seen, ins, upd, walk_err = set(), [], [], []
+                lib = photoslibrary_of(root)          # biblioteca do app Fotos do Mac?
+                pmeta = read_photos_db(lib) if lib else {}
 
                 def flush():
                     if ins:
@@ -412,10 +504,10 @@ class App:
                                      'VALUES(?,?,?,?,?,?,?,?)', ins)
                         ins.clear()
                     if upd:
-                        self.db.many('UPDATE media SET size=?, mtime=?, taken=?, src=? WHERE id=?', upd)
+                        self.db.many('UPDATE media SET size=?, mtime=?, taken=?, src=?, name=? WHERE id=?', upd)
                         upd.clear()
 
-                for dirpath, dirnames, filenames in os.walk(root):
+                for dirpath, dirnames, filenames in os.walk(root, onerror=walk_err.append):
                     if subdirs:
                         dirnames[:] = [d for d in dirnames if not d.startswith('.') and d.lower() not in excl]
                     else:
@@ -433,21 +525,37 @@ class App:
                         except OSError:
                             continue
                         rel = os.path.relpath(full, root).replace(os.sep, '/')
+                        meta = pmeta.get(rel) if pmeta else None
+                        if pmeta and meta is None and re.search(r'_\d+\.mov$', fn, re.I):
+                            continue                  # parte de vídeo de uma Live Photo
+                        if meta and meta[2]:
+                            continue                  # oculta ou na lixeira do app Fotos
                         seen.add(rel)
                         st['found'] += 1
                         ex = existing.get(rel)
                         if ex and ex[0] == s.st_size and abs(ex[1] - s.st_mtime) < 1:
                             continue
-                        taken, src = extract_date(full, kind, fn, s.st_mtime)
+                        name = (meta[0] if meta and meta[0] else fn)
+                        if meta and meta[1]:
+                            taken, src = meta[1], 'fotos-mac'
+                        else:
+                            taken, src = extract_date(full, kind, fn, s.st_mtime)
                         if ex:
-                            upd.append((s.st_size, s.st_mtime, taken, src, ex[2]))
+                            upd.append((s.st_size, s.st_mtime, taken, src, name, ex[2]))
                             st['updated'] += 1
                         else:
-                            ins.append((rel, fn, kind, s.st_size, s.st_mtime, taken, src, now()))
+                            ins.append((rel, name, kind, s.st_size, s.st_mtime, taken, src, now()))
                             st['added'] += 1
                         if len(ins) + len(upd) >= 300:
                             flush()
                 flush()
+                if not seen and walk_err:
+                    e0 = walk_err[0]
+                    if lib and isinstance(e0, PermissionError):
+                        raise PermissionError('Sem permissão para ler a biblioteca do app Fotos. No Mac, abra Ajustes do '
+                                              'Sistema → Privacidade e Segurança → Acesso Total ao Disco e ative o '
+                                              'Terminal (ou o Python); depois reinicie o álbum.')
+                    raise e0
                 gone = [v[2] for k, v in existing.items() if k not in seen]
                 for i in range(0, len(gone), 500):
                     chunk = gone[i:i + 500]
@@ -456,6 +564,8 @@ class App:
                     self.db.x(f'DELETE FROM favorites WHERE media_id IN ({marks})', chunk)
                     self.db.x(f'DELETE FROM album_items WHERE media_id IN ({marks})', chunk)
                 st['removed'] = len(gone)
+                if pmeta:
+                    self.sync_mac_favorites([k for k, v in pmeta.items() if v[3] and not v[2]])
                 st['changed'] = bool(st['added'] or st['updated'] or st['removed'])
         except Exception as e:
             st['error'] = str(e)
@@ -466,6 +576,26 @@ class App:
             if st['changed'] or st['error'] or who != 'automático':
                 det = st['error'] or f"{st['found']} itens · +{st['added']} novos · {st['updated']} atualizados · -{st['removed']} removidos"
                 self.log(who, 'escaneamento', det)
+
+    def sync_mac_favorites(self, rels):
+        """Mantém o álbum compartilhado "Favoritas do app Fotos" igual às favoritas da biblioteca do Mac."""
+        adm = self.db.q("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1", one=True)
+        if not adm:
+            return
+        name = 'Favoritas do app Fotos'
+        a = self.db.q('SELECT id FROM albums WHERE name=? ORDER BY id LIMIT 1', (name,), one=True)
+        if not a:
+            if not rels:
+                return
+            aid = self.db.x('INSERT INTO albums(name, owner, shared, created) VALUES(?,?,1,?)', (name, adm['id'], now())).lastrowid
+        else:
+            aid = a['id']
+        ids = []
+        for i in range(0, len(rels), 500):
+            chunk = rels[i:i + 500]
+            ids += [r['id'] for r in self.db.q(f"SELECT id FROM media WHERE path IN ({','.join('?' * len(chunk))})", chunk)]
+        self.db.x('DELETE FROM album_items WHERE album_id=?', (aid,))
+        self.db.many('INSERT OR IGNORE INTO album_items VALUES(?,?,?)', [(aid, i, now()) for i in ids])
 
     # miniaturas
     def full_path(self, r):
@@ -485,24 +615,32 @@ class App:
         out = os.path.join(self.thumb_dir, f"{r['id']}_{int(r['mtime'])}_{size}.jpg")
         if os.path.exists(out):
             return out
-        if r['kind'] == 'image' and not HAS_PIL:
+        if r['kind'] == 'image' and not (HAS_PIL or SIPS):
             return None
         if r['kind'] == 'video' and not FFMPEG:
             return None
         with self.thumb_sem:
             if os.path.exists(out):
                 return out
-            tmp = out + f'.{threading.get_ident()}.tmp'
+            tmp = out + f'.{threading.get_ident()}.tmp.jpg'
             try:
                 if r['kind'] == 'image':
-                    with Image.open(full) as im:
+                    ok = False
+                    if HAS_PIL:
                         try:
-                            im.draft('RGB', (size * 2, size * 2))
+                            with Image.open(full) as im:
+                                try:
+                                    im.draft('RGB', (size * 2, size * 2))
+                                except Exception:
+                                    pass
+                                im = ImageOps.exif_transpose(im).convert('RGB')
+                                im.thumbnail((size, size), getattr(Image, 'Resampling', Image).LANCZOS)
+                                im.save(tmp, 'JPEG', quality=82)
+                            ok = True
                         except Exception:
-                            pass
-                        im = ImageOps.exif_transpose(im).convert('RGB')
-                        im.thumbnail((size, size), getattr(Image, 'Resampling', Image).LANCZOS)
-                        im.save(tmp, 'JPEG', quality=82)
+                            ok = False
+                    if not ok and SIPS:
+                        sips_convert(full, tmp, size)
                 else:
                     for ss in ('1', '0'):
                         subprocess.run([FFMPEG, '-v', 'error', '-ss', ss, '-i', full, '-frames:v', '1', '-vf',
@@ -754,6 +892,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(403, 'Somente administradores.')
 
 
+def default_media_dir():
+    """Pasta padrão: a biblioteca do app Fotos do Mac, quando existir."""
+    lib = mac_photos_library() if sys.platform == 'darwin' else None
+    return photos_originals(lib) if lib else None
+
+
 def set_cookie(tok, maxage=30 * 86400):
     return {'Set-Cookie': f'sid={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={maxage}'}
 
@@ -801,8 +945,10 @@ def r_state(h):
         'setup': APP.no_users(), 'title': APP.cfg('app_title'),
         'allow_registration': APP.cfg('allow_registration') == '1',
         'user': dict(u) if u else None, 'prefs': APP.prefs(u['id']) if u else None,
-        'caps': {'pil': HAS_PIL, 'ffmpeg': bool(FFMPEG)}, 'version': VERSION,
+        'caps': {'pil': HAS_PIL or bool(SIPS), 'pillow': HAS_PIL, 'sips': bool(SIPS), 'ffmpeg': bool(FFMPEG)}, 'version': VERSION,
         'scan': APP.scan_status if u else None,
+        'default_dir': (APP.root() or default_media_dir() or '') if APP.no_users() else None,
+        'mac_library': bool(photoslibrary_of(APP.root())) if APP.root() else False,
     })
 
 
@@ -927,7 +1073,8 @@ def r_timeline(h):
 
 
 SRC_LABEL = {'exif': 'Metadados EXIF da foto', 'video': 'Metadados do vídeo', 'nome': 'Nome do arquivo',
-             'arquivo': 'Data de modificação do arquivo', 'manual': 'Definida manualmente'}
+             'arquivo': 'Data de modificação do arquivo', 'manual': 'Definida manualmente',
+             'fotos-mac': 'Biblioteca do app Fotos (Mac)'}
 
 
 @route('GET', r'/api/media/(\d+)')
@@ -967,6 +1114,15 @@ def r_file(h, mid):
     r = media_row(mid)
     full = APP.full_path(r)
     ext = os.path.splitext(full)[1].lower()
+    if h.qs.get('jpg') == '1' and SIPS and r['kind'] == 'image' and not HAS_PIL:
+        tmpf = os.path.join(tempfile.gettempdir(), f'album_view_{r["id"]}_{threading.get_ident()}.jpg')
+        try:
+            if sips_convert(full, tmpf, 4096):
+                with open(tmpf, 'rb') as f:
+                    return h.send_bytes(f.read(), 'image/jpeg', 'private, max-age=3600')
+        finally:
+            if os.path.exists(tmpf):
+                os.remove(tmpf)
     if h.qs.get('jpg') == '1' and HAS_PIL and r['kind'] == 'image':
         try:
             with Image.open(full) as im:
@@ -1083,7 +1239,7 @@ def r_scan(h):
 
 @route('GET', '/api/admin/config', auth='admin')
 def r_cfg(h):
-    h.send_json({'config': APP.all_cfg(), 'caps': {'pil': HAS_PIL, 'ffmpeg': bool(FFMPEG)},
+    h.send_json({'config': APP.all_cfg(), 'caps': {'pil': HAS_PIL or bool(SIPS), 'pillow': HAS_PIL, 'sips': bool(SIPS), 'ffmpeg': bool(FFMPEG)},
                  'data_dir': APP.data_dir, 'media_count': APP.db.q('SELECT COUNT(*) c FROM media', one=True)['c']})
 
 
@@ -1244,6 +1400,12 @@ def r_organize(h):
     APP.set_cfg('organize_pattern', pattern)
     APP.set_cfg('organize_dest', dest)
     root, dest_abs, plans = APP.plan_organize(dest, pattern)
+    lib = photoslibrary_of(root)
+    if lib and mode == 'move':
+        raise ApiError(400, 'Os arquivos da biblioteca do app Fotos não podem ser movidos (isso corromperia a biblioteca). '
+                            'Use "Copiar" para uma pasta fora dela.')
+    if lib and photoslibrary_of(dest_abs):
+        raise ApiError(400, 'Escolha um destino fora da biblioteca do app Fotos.')
     rootr, destr = os.path.realpath(root), os.path.realpath(dest_abs)
     inside = destr == rootr or destr.startswith(rootr + os.sep)
     if mode == 'copy' and inside:
@@ -1288,6 +1450,7 @@ def main():
     ap.add_argument('--lan', action='store_true', help='aceitar conexões de outros aparelhos da rede local')
     ap.add_argument('--data', default=os.path.join(APP_DIR, 'album_dados'), help='pasta dos dados do app')
     ap.add_argument('--no-browser', action='store_true')
+    ap.add_argument('--fotos-mac', action='store_true', help='usar a biblioteca do app Fotos do Mac como pasta de mídia')
     ap.add_argument('--porta-fixa', action='store_true',
                     help='não tentar outra porta se a escolhida estiver ocupada (uso em servidor)')
     a = ap.parse_args()
@@ -1296,6 +1459,13 @@ def main():
         if not os.path.isdir(a.dir):
             sys.exit(f'Pasta não encontrada: {a.dir}')
         APP.set_cfg('media_dir', os.path.abspath(a.dir))
+    elif a.fotos_mac or not APP.root():
+        d = default_media_dir()
+        if d:
+            APP.set_cfg('media_dir', d)
+            print(f'  Usando a biblioteca do app Fotos: {d}')
+        elif a.fotos_mac:
+            sys.exit('Biblioteca do app Fotos não encontrada em ~/Pictures.')
     host = '0.0.0.0' if a.lan else a.host
     srv = None
     if not (1024 < a.port < 65536):
@@ -1715,18 +1885,18 @@ function pickFolder(start){return new Promise(res=>{
 /* ---------- autenticação ---------- */
 async function boot(){
   const st=await api('/api/state'); S.title=st.title; S.caps=st.caps; S.version=st.version; document.title=st.title;
-  if(st.setup) return renderSetup();
+  if(st.setup) return renderSetup(st);
   if(!st.user) return renderLogin(st);
   startApp(st);
 }
 function authShell(inner){ $('#app').classList.add('hidden'); const a=$('#auth'); a.classList.remove('hidden'); a.innerHTML=`<div class="card"><div class="logo">${ic('image')}</div>${inner}</div>`; return a }
-function renderSetup(){
+function renderSetup(st){ st=st||{};
   const a=authShell(`<h1>Bem-vindo ao seu álbum</h1><p class="sub">Configuração inicial — você será o administrador.</p>
    <form id="fS"><label class="f"><span>Nome do álbum</span><input name="title" value="Meu Álbum" maxlength="60"></label>
    <label class="f"><span>Usuário administrador</span><input name="username" required autocomplete="username"></label>
    <label class="f"><span>Senha</span><input name="password" type="password" required autocomplete="new-password"></label>
    <label class="f"><span>Confirmar senha</span><input name="password2" type="password" required autocomplete="new-password"></label>
-   <label class="f"><span>Pasta com fotos e vídeos</span><div class="row"><input name="media_dir" class="mono" placeholder="ex.: C:\\Users\\Você\\Pictures"><button type="button" class="btn" id="brw">${ic('folder')}</button></div></label>
+   <label class="f"><span>Pasta com fotos e vídeos</span><div class="row"><input name="media_dir" class="mono" value="${esc(st.default_dir||'')}" placeholder="ex.: C:\\Users\\Você\\Pictures"><button type="button" class="btn" id="brw">${ic('folder')}</button></div>${/\.photoslibrary/i.test(st.default_dir||'')?'<small class="note">Biblioteca do app Fotos do Mac encontrada e usada como padrão (somente leitura).</small>':''}</label>
    <div class="err-t" id="err"></div><button class="btn primary block">Começar</button></form>`);
   $('#brw',a).onclick=async()=>{const p=await pickFolder($('[name=media_dir]',a).value); if(p)$('[name=media_dir]',a).value=p};
   $('#fS',a).onsubmit=async e=>{e.preventDefault(); const f=Object.fromEntries(new FormData(e.target));
@@ -2167,7 +2337,7 @@ const TABS={
    <div class="mfoot"><button class="btn primary">Salvar</button></div></form>
    <div class="box"><div class="row" style="justify-content:space-between;flex-wrap:wrap"><div><b>Índice da biblioteca</b><div class="note" id="scSt"></div></div>
    <div class="row"><button class="btn sm" id="scGo">${ic('refresh')} Escanear agora</button><button class="btn sm ghost" id="thClr">Limpar miniaturas</button></div></div><div class="prog hidden" id="scPr"><i style="width:100%;opacity:.5"></i></div></div>
-   <div class="box note">Miniaturas de fotos: ${d.caps.pil?'<span class="okc">Pillow instalado ✓</span>':'<span class="noc">Pillow não instalado</span> — as fotos originais serão usadas (mais lento). Instale com <span class="mono">pip install pillow</span>'}<br>
+   <div class="box note">Miniaturas de fotos: ${d.caps.pillow?'<span class="okc">Pillow instalado ✓</span>':d.caps.sips?'<span class="okc">sips do macOS ✓</span> (HEIC suportado)':'<span class="noc">Pillow não instalado</span> — as fotos originais serão usadas (mais lento). Instale com <span class="mono">pip install pillow</span>'}<br>
    Miniaturas de vídeos: ${d.caps.ffmpeg?'<span class="okc">ffmpeg encontrado ✓</span>':'<span class="noc">ffmpeg não encontrado</span> — o navegador gera a prévia. Instale o ffmpeg e coloque-o no PATH.'}</div>`;
   $('#brw',b).onclick=async()=>{const p=await pickFolder($('[name=media_dir]',b).value); if(p)$('[name=media_dir]',b).value=p};
   $('#fB',b).onsubmit=async e=>{e.preventDefault(); const f=e.target; try{ const r=await api('/api/admin/config',{body:{media_dir:f.media_dir.value,include_subdirs:f.include_subdirs.checked?'1':'0',exclude_dirs:f.exclude_dirs.value,scan_interval:f.scan_interval.value}});
@@ -2188,6 +2358,8 @@ const TABS={
    <div class="mfoot"><button class="btn" id="oPrev">Gerar prévia</button><button class="btn primary" id="oRun" disabled>Executar</button></div>
    <div id="oOut"></div>`;
   let mode='move';
+  if(/\.photoslibrary/i.test(c.media_dir)){ mode='copy'; $$('[data-pref=omode]',b).forEach(y=>y.classList.toggle('on',y.dataset.val==='copy'));
+    b.insertAdjacentHTML('afterbegin','<div class="box note">A pasta atual é a <b>biblioteca do app Fotos do Mac</b>: ela nunca é alterada. Use <b>Copiar</b> para gerar cópias organizadas por data numa pasta fora dela (com os nomes originais das fotos).</div>') }
   b.onclick=e=>{ const p=e.target.closest('.presets [data-p]'); if(p){$('#oPat',b).value=p.dataset.p; $('#oRun',b).disabled=true}
     const s=e.target.closest('[data-pref=omode]'); if(s){mode=s.dataset.val; $$('[data-pref=omode]',b).forEach(y=>y.classList.toggle('on',y===s)); $('#oRun',b).disabled=true} };
   $('#oBrw',b).onclick=async()=>{const p=await pickFolder($('#oDest',b).value||c.media_dir); if(p){$('#oDest',b).value=p;$('#oRun',b).disabled=true}};
