@@ -1458,7 +1458,12 @@ def main():
     if a.dir:
         if not os.path.isdir(a.dir):
             sys.exit(f'Pasta não encontrada: {a.dir}')
-        APP.set_cfg('media_dir', os.path.abspath(a.dir))
+        d = os.path.abspath(a.dir)
+        # --dir só vale quando muda (1ª vez ou /etc/album.env alterado): a pasta escolhida
+        # em Configurações → Biblioteca continua valendo depois de reiniciar o serviço.
+        if APP.cfg('cli_dir') != d:
+            APP.set_cfg('media_dir', d)
+            APP.set_cfg('cli_dir', d)
     elif a.fotos_mac or not APP.root():
         d = default_media_dir()
         if d:
